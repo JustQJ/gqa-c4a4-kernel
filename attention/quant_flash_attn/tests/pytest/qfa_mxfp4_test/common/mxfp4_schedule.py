@@ -37,6 +37,11 @@ def decode_sections(metadata, params):
     small_decode = p['D'] == 256 and p['q_scale_layout'] == 'N2TGD' and (m_base, task_n) == (64, 256)
     if sections < 1 or cores < 1 or ((m_base, task_n) != legacy_tile and not small_decode):
         raise ValueError(f'Unsupported C4 metadata header: {meta[:5]}')
+    # header[6] 是 AICPU 按真实单核 task 数下发的组大小，0 表示用默认 16。
+    # 组边界决定 C2 累积与 V2/Pscale 的分段，参考侧必须跟随，不能写死。
+    group_tasks = 16
+    if len(meta) > 6 and 0 < meta[6] <= 16:
+        group_tasks = meta[6]
     if len(meta) < 16 + sections*cores*16:
         raise ValueError('C4 metadata FA records are truncated')
     head_num = p['N_kv'] if p['q_scale_layout'] == 'N2TGD' else p['N_q']
@@ -92,7 +97,7 @@ def decode_sections(metadata, params):
             if current != expected:
                 raise ValueError(f'Incomplete C4 segments: bn={bn}, mi={mi}, {current}!={expected}')
     return dict(m_base=m_base, task_n=task_n, head_num=head_num, group=group,
-                segments=segments, is_fd=bool(is_fd))
+                group_tasks=group_tasks, segments=segments, is_fd=bool(is_fd))
 
 
 def iter_tiles(params, schedule):
