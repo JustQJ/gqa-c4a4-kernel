@@ -565,7 +565,7 @@ public:
             DataCopy(scaleDst, scaleSrc, scalePairs);
         } else {
             const uint32_t headCount = KvLayoutType == 1 ? constInfo_.n2Size : 1U;
-            CopyFp4RowsGm2L1(dst, src, s2BaseSize, rowBytes, rowBytes * headCount, s2BaseSize);
+            CopyFp4RowsGm2L1<KvLayoutType == 1>(dst, src, s2BaseSize, rowBytes, rowBytes * headCount, s2BaseSize);
             if constexpr (IsKey) {
                 Dn2NzParams params {};
                 params.dnNum = 1;
@@ -799,6 +799,7 @@ public:
         LoadData(valueL0Tensor, valueL1Tensor, valueScaleL1Tensor, valueLoadParams, valueScaleLoadParams);
     }
 
+    template <bool IsBbndKvPayload = false>
     __aicore__ inline void CopyFp4RowsGm2L1(const LocalTensor<uint8_t>& payloadL1Tensor,
                                            const GlobalTensor<uint8_t>& payloadGmTensor, uint32_t rowCount,
                                            uint32_t rowByteCount, uint64_t sourceRowByteStride,
@@ -806,6 +807,48 @@ public:
     {
         if (rowCount == 0) {
             return;
+        }
+        // BBND 交错头读放大修复：128B(D256)/64B(D128) 有效行配 256B 源步长时，ND2NZ 每行
+        // 会带回两个 128B sector（相邻 KV head），约 2x HBM 读放大。把奇偶 token 拆开、各自
+        // 用 512B 步长，只取本头有效行所需 sector；偶数行写 L1 偶数 NZ 行、奇数行写奇数 NZ 行
+        // （dstNzNStride=2），还原原始 NZ 排布。仅 BBND KV payload 且步长 256B、行宽<256B 触发。
+        if constexpr (IsBbndKvPayload) {
+            if (sourceRowByteStride == 256U && rowByteCount < 256U) {
+                const uint32_t evenCount = (rowCount + 1U) / 2U;
+                const uint32_t oddCount = rowCount / 2U;
+                if (oddCount == evenCount) {
+                    // 行数为偶：一次 ndNum=2 双矩阵（偶/奇各一矩阵），省一次发指令、缩短 MTE2。
+                    Nd2NzParams p {};
+                    p.ndNum = 2;
+                    p.nValue = evenCount;
+                    p.dValue = rowByteCount;
+                    p.srcDValue = 512U;
+                    p.srcNdMatrixStride = 256U;
+                    p.dstNzNStride = 2;
+                    p.dstNzMatrixStride = 32U;
+                    p.dstNzC0Stride = destinationRowStride;
+                    DataCopy<uint8_t>(payloadL1Tensor, payloadGmTensor, p);
+                } else {
+                    // 行数为奇：两矩阵 nValue 不等，退化为两次单矩阵。
+                    Nd2NzParams pe {};
+                    pe.ndNum = 1;
+                    pe.nValue = evenCount;
+                    pe.dValue = rowByteCount;
+                    pe.srcDValue = 512U;
+                    pe.dstNzNStride = 2;
+                    pe.dstNzC0Stride = destinationRowStride;
+                    DataCopy<uint8_t>(payloadL1Tensor, payloadGmTensor, pe);
+                    Nd2NzParams po {};
+                    po.ndNum = 1;
+                    po.nValue = oddCount;
+                    po.dValue = rowByteCount;
+                    po.srcDValue = 512U;
+                    po.dstNzNStride = 2;
+                    po.dstNzC0Stride = destinationRowStride;
+                    DataCopy<uint8_t>(payloadL1Tensor[32U], payloadGmTensor[256U], po);
+                }
+                return;
+            }
         }
         Nd2NzParams payloadCopyParams {};
         payloadCopyParams.ndNum = 1;
@@ -981,7 +1024,7 @@ public:
                     kvPayloadGmTensor[payloadGmByteOffset + pageTokenOffset * 32U], payloadCopyParams);
             } else {
                 const uint64_t sourceOffset = payloadGmByteOffset + pageTokenOffset * tokenByteStride;
-                CopyFp4RowsGm2L1(kvPayloadL1Tensor[copiedTokenCount * 32U], kvPayloadGmTensor[sourceOffset],
+                CopyFp4RowsGm2L1<KvLayoutType == 1>(kvPayloadL1Tensor[copiedTokenCount * 32U], kvPayloadGmTensor[sourceOffset],
                     pageTokenCount, payloadRowBytes, tokenByteStride, s2BaseSize);
             }
             copiedTokenCount += pageTokenCount;
