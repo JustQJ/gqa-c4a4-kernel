@@ -313,10 +313,21 @@ bool QuantFlashAttnMetadataCpuKernel::ParamsInit()
             maskMode_, static_cast<int64_t>(winLeft_), static_cast<int64_t>(winRight_),
             optiling::quant_flash_attn::qfa_tiling_util::LAYOUT_BSND, static_cast<uint32_t>(quantMode_), sOuterFactor,
             sInnerFactor);
+        namespace tile = optiling::quant_flash_attn::qfa_tiling_util;
+        const uint32_t headDimV = headDimV_ > 0 ? headDimV_ : headDim_;
+        if (quantMode_ == 5 && aivCoreNum_ / aicCoreNum_ == 2 && numHeadsKv_ != 0 &&
+            tile::UseMxfp4M64Decode(isMxfp4Decode, headDim_, headDimV, maxSeqlenQ_, numHeadsQ_ / numHeadsKv_)) {
+            sOuterFactor = tile::SOUTER_32;
+            sInnerFactor = tile::SINNER_256;
+        }
     }
     mBaseSize_ = sOuterFactor;
     s2BaseSize_ = sInnerFactor;
     mBaseSize_ = mBaseSize_ * (aivCoreNum_ / aicCoreNum_);
+    // 运行时流水节奏（三布局通用）：仅 MXFP4 ND decode 且非 Ascend960。
+    // 短尾形状（单核 task 数少）由 SetPipelineRhythm 按真实负载缩小 GROUP_N/PRELOAD_N。
+    rhythmDecode_ = isMxfp4Decode && quantMode_ == 5 &&
+                    socVersion_.find("Ascend960") == std::string::npos;
     param.mBaseSize = mBaseSize_;
     param.s2BaseSize = s2BaseSize_;
     if ((quantMode_ == 1 || quantMode_ == 5) &&
@@ -1107,6 +1118,42 @@ void QuantFlashAttnMetadataCpuKernel::SetMetadataHead(const SectionStreamKResult
     faMetadata.SetHeadMedata(optiling::HEAD_AIC_NUM_INDEX, static_cast<uint32_t>(aicCoreNum_));
     faMetadata.SetHeadMedata(optiling::HEAD_AIV_NUM_INDEX, static_cast<uint32_t>(aivCoreNum_));
     faMetadata.SetHeadMedata(optiling::HEAD_NEED_INIT_OUTPUT_INDEX, needInitOutput_ ? 1U : 0U);
+    SetPipelineRhythm(splitRes, faMetadata);
+}
+
+// 按单核 task 数选 C1/C2 流水节奏。总 tick 数约为 task 数 + PRELOAD_N，短尾形状里排空段占比
+// 很高（如 decode_3/4 单核仅十余个 task，PRELOAD_N=20 时排空段占比过半），缩小 PRELOAD_N
+// 直接减少总 tick。约束仍是 GROUP_N + DELAY_P_SCALE_N(3) <= PRELOAD_N，否则组 Pscale 发布
+// 晚于 Cube 首个 C2 而互等。三种 KV 布局（BBND/BNBD/NZ）的 ND decode 共用同一套流水，
+// 分档阈值按各布局单核 task 数实测标定；其余路径写 0，kernel 用编译期默认值，行为不变。
+void QuantFlashAttnMetadataCpuKernel::SetPipelineRhythm(const SectionStreamKResult& splitRes,
+                                                        optiling::detail::FaMetaData& faMetadata)
+{
+    uint32_t groupN = 0U;
+    uint32_t preloadN = 0U;
+    if (rhythmDecode_) {
+        uint32_t maxCoreBlock = 0U;
+        bool fdActive = false;
+        for (uint32_t sectionId = 0; sectionId < splitRes.sectionNum; ++sectionId) {
+            maxCoreBlock = std::max(maxCoreBlock, splitRes.sectionFaResult[sectionId].maxCoreBlock);
+            fdActive = fdActive || splitRes.sectionFdResult[sectionId].usedVecNum > 0;
+        }
+        // 长尾形状保持深流水（已实测最优）；短尾按 task 数缩短排空段。
+        if (maxCoreBlock > 0U && maxCoreBlock < 40U) {
+            if (maxCoreBlock >= 20U) {
+                // FD 开启时 V2/Pscale 更新更频繁，group 16->8 的开销会抵消排空收益
+                // （实测 decode_4 回退 0.7%~1.6%），改用温和档 12/15；
+                // FD 关闭保持 8/11（实测 decode_3 收益 7%~9%）。
+                groupN = fdActive ? 12U : 8U;
+                preloadN = fdActive ? 15U : 11U;
+            } else {
+                groupN = 4U;
+                preloadN = 7U;
+            }
+        }
+    }
+    faMetadata.SetHeadMedata(optiling::HEAD_GROUP_N_INDEX, groupN);
+    faMetadata.SetHeadMedata(optiling::HEAD_PRELOAD_N_INDEX, preloadN);
 }
 
 void QuantFlashAttnMetadataCpuKernel::SetMetadataFa(const SectionStreamKResult& splitRes,
