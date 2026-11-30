@@ -56,3 +56,7 @@ pre-commit_reports/
 # Local QFA experiments and profiling artifacts
 /attention/quant_flash_attn/tests/pytest/mxfp4_vector/
 /operators/
+
+# Local C4A4 verification report folders (kept locally, not tracked)
+/C4a4Changed-20261126/
+/C4a4withoutChange-20261126/

@@ -1,7 +1,7 @@
 # 当前优化合并版 vs 原始基线 三布局性能对比
 
-- 日期：2026-11-27
-- 基线：`C4a4withoutChange-20261126`（kernel2 HEAD `54a208a35` 原样，包 k2base）
+- 日期：2026-11-28（测量于 2026-11-27）
+- 基线：kernel2 HEAD `54a208a35` 原样（包 k2base）
 - 当前合并版（包 k2all）：D4 节奏推广 + FD 感知分档 + BBND ND2NZ 读放大修复（+ perf_convert 回退）
 - 环境：宿主机 179.223.2.2 / 容器 k831，CANN 9.2.1，Ascend950PR，**干净卡 NPU5 同轮 A/B**
 - 口径：bench16k Graph+Event，预热 3、5 轮×20 回放取中位数，D256/Nq16/Nkv2/page128/schema2
